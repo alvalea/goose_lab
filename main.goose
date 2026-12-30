@@ -1,11 +1,19 @@
-// A spinning, lit 3D cube in a resizable window.
-// Arrow keys turn it; Escape or closing the window quits.
+// A lit 3D cube that falls onto a floor, in a resizable window.
+// Physics by goose_physics (Box3D). Arrow keys move the camera around;
+// Escape or closing the window quits.
 // Adapted from samples/27_gfx_cube.goose in aardappel/goose.
 
 import std;
 import vec;
 import math;
 import gfx;
+import physics;
+
+// Meters and seconds. The floor's top is at y = 0.
+let CUBE_HALF = float3 { 0.5, 0.5, 0.5 };
+let FLOOR_HALF = float3 { 5.0, 0.25, 5.0 };
+let START_HEIGHT: f32 = 4.0;    // of the cube's center
+let STEP: f32 = 1.0 / 60.0;
 
 // One corner of one face: where it is, which way the face points, and the
 // face's color as four bytes, which the pipeline below has the shader read
@@ -18,11 +26,9 @@ struct Transform { model: gfx::mat4, view_proj: gfx::mat4 }
 
 // Four corners and two triangles per face, counterclockwise seen from
 // outside, which is what culling back faces keeps.
-fn cube(verts: Vertex[>..]&, indices: u16[>..]&) {
+fn box(verts: Vertex[>..]&, indices: u16[>..]&, half: float3, colors: u8[4][6]) {
     let axes: float3[3] = [float3 { 1.0, 0.0, 0.0 }, float3 { 0.0, 1.0, 0.0 },
                            float3 { 0.0, 0.0, 1.0 }];
-    let colors: u8[4][6] = [[230, 80, 60, 255], [240, 170, 50, 255], [90, 200, 90, 255],
-                            [70, 160, 230, 255], [160, 100, 220, 255], [230, 230, 230, 255]];
     for f in 6 {
         // A face's normal, and two directions along it whose cross product
         // is the normal.
@@ -35,23 +41,42 @@ fn cube(verts: Vertex[>..]&, indices: u16[>..]&) {
                                   float2 { 1.0, 1.0 }, float2 { -1.0, 1.0 }];
         for c in corners {
             let p = n + u * float3 { c.x, c.x, c.x } + v * float3 { c.y, c.y, c.y };
-            verts.push(Vertex { pos: p * float3 { 0.5, 0.5, 0.5 }, normal: n, color: colors[f] });
+            verts.push(Vertex { pos: p * half, normal: n, color: colors[f] });
         }
         indices.append([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
+// Where a body is, as a model matrix: its rotation, then its position.
+fn model_matrix(t: physics::Transform) -> gfx::mat4 {
+    let m = physics::rotation_matrix(t.q);
+    gfx::mat4 { c0: float4 { m.cx.x, m.cx.y, m.cx.z, 0.0 },
+                c1: float4 { m.cy.x, m.cy.y, m.cy.z, 0.0 },
+                c2: float4 { m.cz.x, m.cz.y, m.cz.z, 0.0 },
+                c3: float4 { t.p.x, t.p.y, t.p.z, 1.0 } }
+}
+
 fn main() {
-    guard gfx::open("Goose Lab: cube", 800, 600, gfx::WINDOW_RESIZABLE) else {
+    guard gfx::open("Goose Lab: falling cube", 800, 600, gfx::WINDOW_RESIZABLE) else {
         print("gfx: ", gfx::error());
         return;
     }
     defer gfx::close();
 
+    // Two boxes with the same indices, so one index buffer serves both.
+    let cube_colors: u8[4][6] = [[230, 80, 60, 255], [240, 170, 50, 255], [90, 200, 90, 255],
+                                 [70, 160, 230, 255], [160, 100, 220, 255], [230, 230, 230, 255]];
+    let floor_color: u8[4] = [110, 118, 128, 255];
+    let floor_colors: u8[4][6] = [floor_color, floor_color, floor_color,
+                                  floor_color, floor_color, floor_color];
     var verts:   Vertex[>..] = [];
     var indices: u16[>..]    = [];
-    cube(verts, indices);
-    let vertex_buffer = gfx::vertex_buffer(bytes_of(verts));
+    box(verts, indices, CUBE_HALF, cube_colors);
+    var floor_verts:   Vertex[>..] = [];
+    var floor_indices: u16[>..]    = [];
+    box(floor_verts, floor_indices, FLOOR_HALF, floor_colors);
+    let cube_buffer = gfx::vertex_buffer(bytes_of(verts));
+    let floor_buffer = gfx::vertex_buffer(bytes_of(floor_verts));
     let index_buffer = gfx::index_buffer(bytes_of(indices));
     // The vertex shader: each corner moved by the model and view-projection
     // matrices of a uniform block, its normal turned with the model.
@@ -89,30 +114,59 @@ fn main() {
     desc.formats[2] = gfx::VERTEX_UBYTE4_NORM;
     let cube_pipeline = gfx::pipeline(cube_vs, cube_fs, desc);
 
+    // The physics world, with gravity of -10 m/s^2 along y.
+    let world = physics::create_world();
+    defer physics::destroy(world);
+
+    // The floor is a static body: it never moves.
+    let floor_at = float3 { 0.0, -FLOOR_HALF.y, 0.0 };
+    let ground = physics::create_body(world, physics::BodyDef { position: floor_at });
+    physics::create_box_shape(ground, physics::ShapeDef {}, FLOOR_HALF);
+
+    // The cube is dynamic: gravity and collisions move it.
+    let body = physics::create_body(world, physics::BodyDef {
+        body_type: physics::DYNAMIC, position: float3 { 0.0, START_HEIGHT, 0.0 } });
+    physics::create_box_shape(body, physics::ShapeDef {}, CUBE_HALF);
+
     var yaw:   f32 = 0.6;
-    var pitch: f32 = 0.5;
+    var pitch: f32 = 0.35;
+    var pending: f64 = 0.0;     // time not yet simulated
     while gfx::frame() {
         if gfx::key_pressed("Escape") { break; }
-        if gfx::key_down("Left")  { yaw -= 0.04; }
-        if gfx::key_down("Right") { yaw += 0.04; }
-        if gfx::key_down("Up")    { pitch -= 0.04; }
-        if gfx::key_down("Down")  { pitch += 0.04; }
-        yaw += 0.01;
+        if gfx::key_down("Left")  { yaw -= 0.02; }
+        if gfx::key_down("Right") { yaw += 0.02; }
+        if gfx::key_down("Up")    { pitch = min(pitch + 0.02, 1.4); }
+        if gfx::key_down("Down")  { pitch = max(pitch - 0.02, 0.05); }
 
-        // Read the size every frame, so the cube keeps its shape on resize.
+        // Fixed steps, so the fall takes as long on any display.
+        pending += min(gfx::delta_time(), 0.1);
+        while pending >= STEP {
+            physics::step(world, STEP, 4);
+            pending -= STEP;
+        }
+
+        // Read the size every frame, so the scene keeps its shape on resize.
         let size = gfx::screen_size();
         let aspect = size.x as f32 / size.y;
-        let model = gfx::mul(gfx::rotate(float3 { 1.0, 0.0, 0.0 }, pitch),
-                             gfx::rotate(float3 { 0.0, 1.0, 0.0 }, yaw));
-        let view = gfx::look_at(float3 { 0.0, 0.4, 3.0 }, float3_0, float3 { 0.0, 1.0, 0.0 });
-        let projection = gfx::perspective(0.8, aspect, 0.1, 20.0);
-        let transform = Transform { model: model, view_proj: gfx::mul(projection, view) };
+        let eye = float3 { 11.0 * cos(pitch) * sin(yaw), 2.0 + 11.0 * sin(pitch),
+                           11.0 * cos(pitch) * cos(yaw) };
+        let view = gfx::look_at(eye, float3 { 0.0, 2.0, 0.0 }, float3 { 0.0, 1.0, 0.0 });
+        let projection = gfx::perspective(0.8, aspect, 0.1, 50.0);
+        let view_proj = gfx::mul(projection, view);
+        let floor_transform = physics::Transform { p: floor_at, q: physics::quat_identity };
 
         gfx::begin_screen(float4 { 0.1, 0.12, 0.16, 1.0 });
         gfx::bind(cube_pipeline);
-        gfx::bind_vertex_buffer(vertex_buffer);
         gfx::bind_index_buffer(index_buffer, 2);
-        gfx::uniforms(gfx::VERTEX, 0, transform);
+
+        gfx::bind_vertex_buffer(floor_buffer);
+        gfx::uniforms(gfx::VERTEX, 0, Transform { model: model_matrix(floor_transform),
+                                                  view_proj: view_proj });
+        gfx::draw_indexed(indices.len);
+
+        gfx::bind_vertex_buffer(cube_buffer);
+        gfx::uniforms(gfx::VERTEX, 0, Transform { model: model_matrix(physics::transform(body)),
+                                                  view_proj: view_proj });
         gfx::draw_indexed(indices.len);
         gfx::end_pass();
     }
