@@ -1,6 +1,6 @@
-// A lit 3D cube that falls onto a floor, in a resizable window.
-// Physics by goose_physics (Box3D). Arrow keys move the camera around;
-// Escape or closing the window quits.
+// Lit 3D cubes that fall onto a floor, in a resizable window.
+// Physics by goose_physics (Box3D). Space drops a new cube, arrow keys move
+// the camera around; Escape or closing the window quits.
 // Adapted from samples/27_gfx_cube.goose in aardappel/goose.
 
 import std;
@@ -12,7 +12,7 @@ import physics;
 // Meters and seconds. The floor's top is at y = 0.
 let CUBE_HALF = float3 { 0.5, 0.5, 0.5 };
 let FLOOR_HALF = float3 { 5.0, 0.25, 5.0 };
-let START_HEIGHT: f32 = 4.0;    // of the cube's center
+let SPAWN_HEIGHT: f32 = 6.0;    // of a new cube's center
 let STEP: f32 = 1.0 / 60.0;
 
 // One corner of one face: where it is, which way the face points, and the
@@ -57,7 +57,7 @@ fn model_matrix(t: physics::Transform) -> gfx::mat4 {
 }
 
 fn main() {
-    guard gfx::open("Goose Lab: falling cube", 800, 600, gfx::WINDOW_RESIZABLE) else {
+    guard gfx::open("Goose Lab: falling cubes", 800, 600, gfx::WINDOW_RESIZABLE) else {
         print("gfx: ", gfx::error());
         return;
     }
@@ -123,10 +123,8 @@ fn main() {
     let ground = physics::create_body(world, physics::BodyDef { position: floor_at });
     physics::create_box_shape(ground, physics::ShapeDef {}, FLOOR_HALF);
 
-    // The cube is dynamic: gravity and collisions move it.
-    let body = physics::create_body(world, physics::BodyDef {
-        body_type: physics::DYNAMIC, position: float3 { 0.0, START_HEIGHT, 0.0 } });
-    physics::create_box_shape(body, physics::ShapeDef {}, CUBE_HALF);
+    // One body per cube, added when Space is pressed.
+    var cubes: physics::Body[>..] = [];
 
     var yaw:   f32 = 0.6;
     var pitch: f32 = 0.35;
@@ -137,6 +135,14 @@ fn main() {
         if gfx::key_down("Right") { yaw += 0.02; }
         if gfx::key_down("Up")    { pitch = min(pitch + 0.02, 1.4); }
         if gfx::key_down("Down")  { pitch = max(pitch - 0.02, 0.05); }
+
+        // A new dynamic cube, high up: gravity and collisions move it.
+        if gfx::key_pressed("Space") {
+            let body = physics::create_body(world, physics::BodyDef {
+                body_type: physics::DYNAMIC, position: float3 { 0.0, SPAWN_HEIGHT, 0.0 } });
+            physics::create_box_shape(body, physics::ShapeDef {}, CUBE_HALF);
+            cubes.push(body);
+        }
 
         // Fixed steps, so the fall takes as long on any display.
         pending += min(gfx::delta_time(), 0.1);
@@ -165,9 +171,11 @@ fn main() {
         gfx::draw_indexed(indices.len);
 
         gfx::bind_vertex_buffer(cube_buffer);
-        gfx::uniforms(gfx::VERTEX, 0, Transform { model: model_matrix(physics::transform(body)),
-                                                  view_proj: view_proj });
-        gfx::draw_indexed(indices.len);
+        for body in cubes {
+            gfx::uniforms(gfx::VERTEX, 0, Transform { model: model_matrix(physics::transform(body)),
+                                                      view_proj: view_proj });
+            gfx::draw_indexed(indices.len);
+        }
         gfx::end_pass();
     }
 }
